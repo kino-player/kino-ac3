@@ -87,7 +87,7 @@ module Kino::AC3
     ]
 
     # Maps frequency bin (0..255) -> masking band (0..49)
-    MASK_TAB : StaticArray(Int32, 256) = begin
+    MASK_TAB = begin
       arr = StaticArray(Int32, 256).new(49)
       50.times do |b|
         s = BAND_START[b]
@@ -221,7 +221,7 @@ module Kino::AC3
     ]
 
     # Precomputed exponent ungrouping table: 7-bit code (0..124) -> 3 differential codes (-2..+2)
-    UNGROUP_EXP : StaticArray(StaticArray(Int32, 3), 125) = begin
+    UNGROUP_EXP = begin
       tbl = StaticArray(StaticArray(Int32, 3), 125).new { StaticArray[0, 0, 0] }
       125.times do |i|
         e0 = (i // 25) - 2
@@ -233,7 +233,7 @@ module Kino::AC3
     end
 
     # Precomputed 2^(-exp) scale table for exp 0..31
-    EXP_SCALE : StaticArray(Float64, 32) = StaticArray(Float64, 32).new { |e| Math.ldexp(1.0, -e) }
+    EXP_SCALE = StaticArray(Float64, 32).new { |e| Math.ldexp(1.0, -e) }
 
     # Modified Bessel function of the first kind I0(x) for KBD window generation
     private def self.bessel_i0(x : Float64) : Float64
@@ -252,7 +252,7 @@ module Kino::AC3
 
     # ATSC A/52 §7.9.3 Kaiser-Bessel-Derived (KBD) window (alpha = 5, N = 512, first 256 samples).
     # Symmetric: w[511 - n] = w[n], and w[n]^2 + w[255 - n]^2 = 1.
-    KBD_WINDOW : StaticArray(Float64, 256) = begin
+    KBD_WINDOW = begin
       alpha_pi = 5.0 * Math::PI
       n_half = 256
       w_kaiser = Array(Float64).new(n_half + 1, 0.0)

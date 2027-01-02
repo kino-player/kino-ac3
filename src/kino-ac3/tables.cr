@@ -87,6 +87,115 @@ module Kino::AC3
       true, false, true, false, true, false, true, false, true,
     ]
 
+    # E-AC-3 Enhanced Coupling sub-band transform start bin boundaries (A/52E Table E3.9)
+    # Sub-bands 0..3 have 6 bins each; sub-bands 4..21 have 12 bins each; index 22 is upper limit (253).
+    EAC3_ECPL_SUBBND_TAB = StaticArray[
+      13, 19, 25, 31, 37, 49, 61, 73, 85, 97, 109, 121,
+      133, 145, 157, 169, 181, 193, 205, 217, 229, 241, 253,
+    ]
+
+    # E-AC-3 Default Enhanced Coupling banding structure (A/52E Table E2.13)
+    # false = starts a new band, true = combines with previous band.
+    EAC3_DEF_ECPL_BND_STRC = StaticArray[
+      false, false, false, false, false, false, false, false, false,
+      true, false, true, false, true, false, true, true, true,
+      false, true, true, true,
+    ]
+
+    # E-AC-3 Enhanced Coupling amplitude table (A/52E Table E3.10)
+    # ampbnd = (ecplampmanttab[i] / 32) * 2^(-ecplampexptab[i]), with index 31 = 0.0 (-inf dB).
+    EAC3_ECPL_AMP_TAB = begin
+      mant_pattern = StaticArray[0x1b, 0x17, 0x13, 0x10]
+      tbl = StaticArray(Float64, 32).new(0.0)
+      tbl[0] = 1.0 # exp = 0, mant = 0x20 (32 / 32)
+      i = 1
+      while i < 31
+        exp = (i - 1) // 4
+        mant = mant_pattern[(i - 1) % 4]
+        tbl[i] = Math.ldexp(mant.to_f64 / 32.0, -exp)
+        i += 1
+      end
+      tbl[31] = 0.0
+      tbl
+    end
+
+    # E-AC-3 Enhanced Coupling angle table (A/52E Table E3.11)
+    # Normalized angle in [-1.0, +0.96875]; multiply by Math::PI for radians.
+    EAC3_ECPL_ANGLE_TAB = StaticArray(Float64, 64).new do |i|
+      i < 32 ? (i.to_f64 / 32.0) : ((i - 64).to_f64 / 32.0)
+    end
+
+    # E-AC-3 Enhanced Coupling chaos scaling table (A/52E Table E3.12)
+    EAC3_ECPL_CHAOS_TAB = StaticArray[
+      0.0, -1.0 / 7.0, -2.0 / 7.0, -3.0 / 7.0,
+      -4.0 / 7.0, -5.0 / 7.0, -6.0 / 7.0, -1.0,
+    ]
+
+    # CRC-16-IBM (ATSC A/52 §7.11, polynomial 0x8005, MSB-first) byte lookup table
+    CRC16_TAB = begin
+      tbl = StaticArray(UInt16, 256).new(0_u16)
+      256.times do |i|
+        crc = (i.to_u16 << 8)
+        8.times do
+          if (crc & 0x8000_u16) != 0_u16
+            crc = ((crc << 1) ^ 0x8005_u16)
+          else
+            crc = (crc << 1)
+          end
+        end
+        tbl[i] = crc
+      end
+      tbl
+    end
+
+    # Computes ATSC A/52 CRC-16-IBM (poly 0x8005, init 0x0000) over `data`.
+    def self.crc16(data : Bytes, init : UInt16 = 0_u16) : UInt16
+      crc = init
+      tab = CRC16_TAB.to_unsafe
+      i = 0
+      n = data.size
+      while i < n
+        idx = ((crc >> 8) ^ data[i].to_u16) & 0xFF_u16
+        crc = (crc << 8) ^ tab[idx]
+        i += 1
+      end
+      crc
+    end
+
+    # Multiplies two polynomials in GF(2)[x] modulo P(x) = x^16 + x^15 + x^2 + 1 (0x18005).
+    def self.crc16_mul_poly(a : UInt32, b : UInt32) : UInt32
+      res = 0_u32
+      while b != 0_u32
+        res ^= a if (b & 1_u32) != 0_u32
+        a <<= 1
+        a ^= 0x18005_u32 if (a & 0x10000_u32) != 0_u32
+        b >>= 1
+      end
+      res
+    end
+
+    # Computes a^n mod P(x) in GF(2)[x] / (0x18005).
+    def self.crc16_pow_poly(a : UInt32, n : Int32) : UInt32
+      res = 1_u32
+      exp = n
+      base = a
+      while exp > 0
+        res = crc16_mul_poly(res, base) if (exp & 1) != 0
+        base = crc16_mul_poly(base, base)
+        exp >>= 1
+      end
+      res
+    end
+
+    # Computes ATSC A/52 `crc1` for the first 5/8 of a frame where `payload` is
+    # `frame[4...crc1_bytes]` so that `crc16(frame[2...crc1_bytes]) == 0`.
+    def self.compute_crc1(payload : Bytes) : UInt16
+      c_pay = crc16(payload).to_u32
+      # x^(-1) mod 0x18005 = 0xC002 (since x * (x^15 + x^14 + x) = x^16 + x^15 + x^2 = 1 mod P)
+      inv = crc16_pow_poly(0xC002_u32, payload.size * 8 + 16)
+      crc16_mul_poly(c_pay, inv).to_u16
+    end
+
     # E-AC-3 6-block frame exponent strategy table (A/52E Table E.14)
     # 0=REUSE, 1=D15, 2=D25, 3=D45
     # Bits 4..0 of index correspond to whether blocks 1..5 carry new exponents;

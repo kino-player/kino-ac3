@@ -38,10 +38,39 @@ module Kino::AC3
   def self.decode(data : Bytes, *, downmix_stereo : Bool = true) : Decoded
     decode(IO::Memory.new(data), downmix_stereo: downmix_stereo)
   end
+
+  # Encodes interleaved `Float32` PCM samples into *io* as an ATSC A/52 AC-3 bitstream.
+  def self.encode(
+    io : IO,
+    samples : Slice(Float32),
+    *,
+    sample_rate : Int32 = 48_000,
+    channels : Int32 = 2,
+    bitrate : Int32? = nil,
+  ) : Nil
+    Encoder.open(io, sample_rate: sample_rate, channels: channels, bitrate: bitrate) do |enc|
+      enc.write_interleaved(samples)
+    end
+  end
+
+  # Encodes interleaved `Float32` PCM samples into an ATSC A/52 AC-3 bitstream `Bytes`.
+  def self.encode(
+    samples : Slice(Float32),
+    *,
+    sample_rate : Int32 = 48_000,
+    channels : Int32 = 2,
+    bitrate : Int32? = nil,
+  ) : Bytes
+    io = IO::Memory.new
+    encode(io, samples, sample_rate: sample_rate, channels: channels, bitrate: bitrate)
+    io.to_slice
+  end
 end
 
 require "./kino-ac3/bitstream"
 require "./kino-ac3/tables"
 require "./kino-ac3/imdct"
+require "./kino-ac3/bit_allocation"
 require "./kino-ac3/frame_decoder"
 require "./kino-ac3/decoder"
+require "./kino-ac3/encoder"

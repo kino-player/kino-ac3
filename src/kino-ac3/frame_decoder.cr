@@ -82,11 +82,8 @@ module Kino::AC3
     @bap = Array(Array(Int32)).new(6) { Array(Int32).new(256, 0) }
     @cplbap = Array(Int32).new(256, 0)
 
-    # Scratch arrays for bit allocation
-    @psd = Array(Int32).new(256, 0)
-    @bndpsd = Array(Int32).new(50, 0)
-    @excite = Array(Int32).new(50, 0)
-    @mask = Array(Int32).new(50, 0)
+    # Shared parametric bit allocation engine (ATSC A/52 §7.2.2)
+    @bit_alloc = BitAllocation.new
 
     # Block-persistent state within a frame
     @blksw = StaticArray(Bool, 5).new(false)
@@ -181,6 +178,7 @@ module Kino::AC3
 
     # E-AC-3 Spectral Extension (SPX) state
     @spxinu : Bool = false
+    @spxbegf : Int32 = 0
     @chinspx = StaticArray(Bool, 5).new(false)
     @spx_copy_start_bin : Int32 = 0
     @spx_begin_bin : Int32 = 0
@@ -193,6 +191,22 @@ module Kino::AC3
     @spxco = Array(Array(Float64)).new(5) { Array(Float64).new(17, 0.0) }
     @spx_noise_blend = StaticArray(Float64, 5).new(0.0)
     @spx_signal_blend = StaticArray(Float64, 5).new(0.0)
+
+    # E-AC-3 Enhanced Coupling (ECPL) state (ETSI TS 102 366 / ATSC A/52 Annex E)
+    @ecplinu : Bool = false
+    @ecpl_begin_subbnd : Int32 = 0
+    @ecpl_end_subbnd : Int32 = 0
+    @necplbnd : Int32 = 0
+    @ecplbndstrc = StaticArray(Bool, 22).new(false)
+    @ecpl_bnd_start = StaticArray(Int32, 22).new(0)
+    @ecpl_bnd_end = StaticArray(Int32, 22).new(0)
+    @ecpl_firstchincpl : Int32 = -1
+    @ecplangleintrp : Bool = false
+    @ecplamp = Array(Array(Int32)).new(5) { Array(Int32).new(22, 0) }
+    @ecplangle = Array(Array(Int32)).new(5) { Array(Int32).new(22, 0) }
+    @ecplchaos = Array(Array(Int32)).new(5) { Array(Int32).new(22, 0) }
+    @ecpltrans = StaticArray(Bool, 5).new(false)
+    @ecpl_quad = Array(Float64).new(256, 0.0)
 
     # Last parsed frame info
     getter last_info : FrameInfo? = nil
@@ -548,7 +562,16 @@ module Kino::AC3
       @cplinu = false
       @phsflginu = false
       @chincpl.fill(false)
+      @ecplinu = false
+      @ecpl_begin_subbnd = 0
+      @ecpl_end_subbnd = 0
+      @necplbnd = 0
+      @ecplbndstrc = Tables::EAC3_DEF_ECPL_BND_STRC
+      @ecpl_firstchincpl = -1
+      @ecplangleintrp = false
+      @ecpltrans.fill(false)
       @spxinu = false
+      @spxbegf = 0
       @chinspx.fill(false)
       @cpldeltbae = 2
       @deltbae.fill(2)
@@ -783,7 +806,8 @@ module Kino::AC3
             nfchans.times { |ch| @chinspx[ch] = br.read_bool }
           end
           spxstrtf = br.read_bits(2)
-          spxbegf = br.read_bits(3)
+          @spxbegf = br.read_bits(3)
+          spxbegf = @spxbegf
           spxendf = br.read_bits(3)
 
           spx_beg_sub = spxbegf < 6 ? spxbegf + 2 : (spxbegf * 2) - 3
@@ -856,58 +880,111 @@ module Kino::AC3
         end
       end
 
-      # 4. Coupling strategy & coordinates
+      # 4. Coupling strategy & coordinates (standard & enhanced coupling, ETSI TS 102 366 §E.1.2.4 / §E.3.3.2)
       @cplinu = @eac3_cplinu[blk]
       if @eac3_cplstre[blk]
         if @cplinu
-          ecplinu = br.read_bool
-          if ecplinu
-            raise Error.new("E-AC-3 enhanced coupling (ecplinu) is not supported")
-          end
+          @ecplinu = br.read_bool
           if acmod == 2
             @chincpl[0] = true
             @chincpl[1] = true
           else
             nfchans.times { |ch| @chincpl[ch] = br.read_bool }
           end
-          @phsflginu = (acmod == 2) ? br.read_bool : false
-          @cplbegf = br.read_bits(4)
-          if !@spxinu
-            @cplendf = br.read_bits(4)
-            @cplendmant = (@cplendf + 3) * 12 + 37
-          else
-            @cplendmant = @spx_begin_bin
-            @cplendf = (@cplendmant - 37) // 12 - 3
-          end
-          @cplstrtmant = @cplbegf * 12 + 37
-          @ncplsubnd = (@cplendmant - @cplstrtmant) // 12
-          if @ncplsubnd < 1 || @ncplsubnd > 18
-            raise Error.new("Invalid E-AC-3 coupling subband count: #{@ncplsubnd}")
-          end
 
-          if br.read_bool # cplbndstrce
-            @cplbndstrc[0] = false
-            @ncplbnd = 1
-            i = 1
-            while i < @ncplsubnd
-              flag = br.read_bool
-              @cplbndstrc[i] = flag
-              @ncplbnd += 1 unless flag
-              i += 1
+          if !@ecplinu
+            @phsflginu = (acmod == 2) ? br.read_bool : false
+            @cplbegf = br.read_bits(4)
+            if !@spxinu
+              @cplendf = br.read_bits(4)
+              @cplendmant = (@cplendf + 3) * 12 + 37
+            else
+              @cplendmant = @spx_begin_bin
+              @cplendf = (@cplendmant - 37) // 12 - 3
+            end
+            @cplstrtmant = @cplbegf * 12 + 37
+            @ncplsubnd = (@cplendmant - @cplstrtmant) // 12
+            if @ncplsubnd < 1 || @ncplsubnd > 18
+              raise Error.new("Invalid E-AC-3 coupling subband count: #{@ncplsubnd}")
+            end
+
+            if br.read_bool # cplbndstrce
+              @cplbndstrc[0] = false
+              @ncplbnd = 1
+              i = 1
+              while i < @ncplsubnd
+                flag = br.read_bool
+                @cplbndstrc[i] = flag
+                @ncplbnd += 1 unless flag
+                i += 1
+              end
+            else
+              @cplbndstrc[0] = false
+              @ncplbnd = 1
+              i = 1
+              while i < @ncplsubnd
+                idx = @cplbegf + i
+                flag = idx < 18 ? Tables::EAC3_DEF_CPL_BND_STRC[idx] : true
+                @cplbndstrc[i] = flag
+                @ncplbnd += 1 unless flag
+                i += 1
+              end
             end
           else
-            @cplbndstrc[0] = false
-            @ncplbnd = 1
-            i = 1
-            while i < @ncplsubnd
-              idx = @cplbegf + i
-              flag = idx < 18 ? Tables::EAC3_DEF_CPL_BND_STRC[idx] : true
-              @cplbndstrc[i] = flag
-              @ncplbnd += 1 unless flag
-              i += 1
+            # Enhanced coupling (ecplinu == 1, ATSC A/52 Annex E §E.1.2.4 / §E.3.3.2)
+            @phsflginu = false
+            ecplbegf = br.read_bits(4)
+            @ecpl_begin_subbnd = if ecplbegf < 3
+                                   ecplbegf * 2
+                                 elsif ecplbegf < 13
+                                   ecplbegf + 2
+                                 else
+                                   ecplbegf * 2 - 10
+                                 end
+            if !@spxinu
+              ecplendf = br.read_bits(4)
+              @ecpl_end_subbnd = ecplendf + 7
+            else
+              @ecpl_end_subbnd = @spxbegf < 6 ? @spxbegf + 5 : @spxbegf * 2
+            end
+
+            if @ecpl_begin_subbnd < 0 || @ecpl_end_subbnd > 22 || @ecpl_begin_subbnd >= @ecpl_end_subbnd
+              raise Error.new("Invalid E-AC-3 enhanced coupling subband range: #{@ecpl_begin_subbnd}...#{@ecpl_end_subbnd}")
+            end
+
+            @cplstrtmant = Tables::EAC3_ECPL_SUBBND_TAB[@ecpl_begin_subbnd]
+            @cplendmant = Tables::EAC3_ECPL_SUBBND_TAB[@ecpl_end_subbnd]
+
+            if br.read_bool # ecplbndstrce
+              start_sbnd = Math.max(9, @ecpl_begin_subbnd + 1)
+              start_sbnd.times { |s| @ecplbndstrc[s] = false }
+              sbnd = start_sbnd
+              while sbnd < @ecpl_end_subbnd
+                @ecplbndstrc[sbnd] = br.read_bool
+                sbnd += 1
+              end
+            elsif blk == 0
+              @ecplbndstrc = Tables::EAC3_DEF_ECPL_BND_STRC
+            end
+
+            # Build enhanced coupling band bin boundaries [start, end)
+            @necplbnd = 0
+            sbnd = @ecpl_begin_subbnd
+            while sbnd < @ecpl_end_subbnd
+              bin_start = Tables::EAC3_ECPL_SUBBND_TAB[sbnd]
+              bin_end = Tables::EAC3_ECPL_SUBBND_TAB[sbnd + 1]
+              if sbnd == @ecpl_begin_subbnd || sbnd < 9 || !@ecplbndstrc[sbnd]
+                @ecpl_bnd_start[@necplbnd] = bin_start
+                @ecpl_bnd_end[@necplbnd] = bin_end
+                @necplbnd += 1
+              else
+                @ecpl_bnd_end[@necplbnd - 1] = bin_end
+              end
+              sbnd += 1
             end
           end
         else
+          @ecplinu = false
           @chincpl.fill(false)
           @eac3_firstcplcos.fill(true)
           @eac3_firstcplleak = true
@@ -916,31 +993,64 @@ module Kino::AC3
       end
 
       if @cplinu
-        cplcoe_any = false
-        nfchans.times do |ch|
-          next unless @chincpl[ch]
-          cplcoe = @eac3_firstcplcos[ch] ? true : br.read_bool
-          @eac3_firstcplcos[ch] = false
-          if cplcoe
-            cplcoe_any = true
-            mstrcplco = br.read_bits(2) * 3
-            @ncplbnd.times do |bnd|
-              cplcoexp = br.read_bits(4)
-              cplcomant = br.read_bits(4)
-              if cplcoexp == 15
-                mant = cplcomant
-                exp = 14 + mstrcplco
-              else
-                mant = cplcomant + 16
-                exp = cplcoexp + mstrcplco
+        if !@ecplinu
+          cplcoe_any = false
+          nfchans.times do |ch|
+            next unless @chincpl[ch]
+            cplcoe = @eac3_firstcplcos[ch] ? true : br.read_bool
+            @eac3_firstcplcos[ch] = false
+            if cplcoe
+              cplcoe_any = true
+              mstrcplco = br.read_bits(2) * 3
+              @ncplbnd.times do |bnd|
+                cplcoexp = br.read_bits(4)
+                cplcomant = br.read_bits(4)
+                if cplcoexp == 15
+                  mant = cplcomant
+                  exp = 14 + mstrcplco
+                else
+                  mant = cplcomant + 16
+                  exp = cplcoexp + mstrcplco
+                end
+                @cplco[ch][bnd] = Math.ldexp(mant.to_f64, -(exp + 2))
               end
-              @cplco[ch][bnd] = Math.ldexp(mant.to_f64, -(exp + 2))
             end
           end
-        end
 
-        if acmod == 2 && @phsflginu && cplcoe_any
-          @ncplbnd.times { |bnd| @phsflg[bnd] = br.read_bool }
+          if acmod == 2 && @phsflginu && cplcoe_any
+            @ncplbnd.times { |bnd| @phsflg[bnd] = br.read_bool }
+          end
+        else
+          # Enhanced coupling coordinates (ETSI TS 102 366 §E.1.2.4)
+          @ecpl_firstchincpl = -1
+          @ecplangleintrp = br.read_bool
+          nfchans.times do |ch|
+            next unless @chincpl[ch]
+            @ecpl_firstchincpl = ch if @ecpl_firstchincpl == -1
+            if @eac3_firstcplcos[ch]
+              ecplparam1e = true
+              ecplparam2e = ch > @ecpl_firstchincpl
+              @eac3_firstcplcos[ch] = false
+            else
+              ecplparam1e = br.read_bool
+              ecplparam2e = ch > @ecpl_firstchincpl ? br.read_bool : false
+            end
+
+            if ecplparam1e
+              @necplbnd.times { |bnd| @ecplamp[ch][bnd] = br.read_bits(5) }
+            end
+            if ecplparam2e
+              @necplbnd.times do |bnd|
+                @ecplangle[ch][bnd] = br.read_bits(6)
+                @ecplchaos[ch][bnd] = br.read_bits(3)
+              end
+            end
+            if ch > @ecpl_firstchincpl
+              @ecpltrans[ch] = br.read_bool
+            else
+              @ecpltrans[ch] = false
+            end
+          end
         end
       end
 
@@ -1209,28 +1319,32 @@ module Kino::AC3
 
       # 12. Uncouple coupling channel into coupled channels
       if @cplinu
-        nfchans.times do |ch|
-          next unless @chincpl[ch]
-          c = @coeffs[ch]
-          dith = @dithflag[ch]
-          bin = @cplstrtmant
-          bnd = -1
-          @ncplsubnd.times do |subnd|
-            bnd += 1 if subnd == 0 || !@cplbndstrc[subnd]
-            coord = @cplco[ch][bnd]
-            if acmod == 2 && ch == 1 && @phsflginu && @phsflg[bnd]
-              coord = -coord
-            end
-            12.times do |k|
-              b = bin + k
-              if @cplbap[b] == 0 && dith
-                c[b] = next_dither * Tables::EXP_SCALE[@cplexps[b]] * coord
-              else
-                c[b] = @cpl_coeffs[b] * coord
+        if !@ecplinu
+          nfchans.times do |ch|
+            next unless @chincpl[ch]
+            c = @coeffs[ch]
+            dith = @dithflag[ch]
+            bin = @cplstrtmant
+            bnd = -1
+            @ncplsubnd.times do |subnd|
+              bnd += 1 if subnd == 0 || !@cplbndstrc[subnd]
+              coord = @cplco[ch][bnd]
+              if acmod == 2 && ch == 1 && @phsflginu && @phsflg[bnd]
+                coord = -coord
               end
+              12.times do |k|
+                b = bin + k
+                if @cplbap[b] == 0 && dith
+                  c[b] = next_dither * Tables::EXP_SCALE[@cplexps[b]] * coord
+                else
+                  c[b] = @cpl_coeffs[b] * coord
+                end
+              end
+              bin += 12
             end
-            bin += 12
           end
+        else
+          apply_ecpl(nfchans)
         end
       end
 
@@ -1270,6 +1384,95 @@ module Kino::AC3
 
       if lfeon
         @imdct.imdct_512(@coeffs[nfchans].to_unsafe, @delay[nfchans].to_unsafe, @block_pcm[nfchans].to_unsafe)
+      end
+    end
+
+    # E-AC-3 Enhanced Coupling (ECPL) synthesis (ETSI TS 102 366 §E.3.3.2 / §E.3.3.14):
+    # Reconstructs coupled channel spectral coefficients from the coupling channel using
+    # per-band amplitude scaling, quadrature (MDST) phase rotation, optional linear angle
+    # interpolation across band centers (`ecplangleintrp`), chaos phase decorrelation, and
+    # transient amplitude compensation (`ecpltrans`).
+    private def apply_ecpl(nfchans : Int32) : Nil
+      # Compute single-block KBD-windowed quadrature (MDST) approximation of @cpl_coeffs
+      # over [@cplstrtmant...@cplendmant] using the exact antisymmetric KBD inner-product kernel.
+      c1 = 0.591385
+      c3 = 0.107905
+      b = @cplstrtmant
+      while b < @cplendmant
+        xm1 = (b - 1 >= @cplstrtmant) ? @cpl_coeffs[b - 1] : 0.0
+        xp1 = (b + 1 < @cplendmant) ? @cpl_coeffs[b + 1] : 0.0
+        xm3 = (b - 3 >= @cplstrtmant) ? @cpl_coeffs[b - 3] : 0.0
+        xp3 = (b + 3 < @cplendmant) ? @cpl_coeffs[b + 3] : 0.0
+        @ecpl_quad[b] = c1 * (xp1 - xm1) + c3 * (xp3 - xm3)
+        b += 1
+      end
+
+      nfchans.times do |ch|
+        next unless @chincpl[ch]
+        c = @coeffs[ch]
+        dith = @dithflag[ch]
+        is_ref = (ch == @ecpl_firstchincpl)
+        trans = @ecpltrans[ch]
+
+        @necplbnd.times do |bnd|
+          b_start = @ecpl_bnd_start[bnd]
+          b_end = @ecpl_bnd_end[bnd]
+          amp = Tables::EAC3_ECPL_AMP_TAB[@ecplamp[ch][bnd]]
+
+          if is_ref
+            bin = b_start
+            while bin < b_end
+              re = (@cplbap[bin] == 0 && dith) ? (next_dither * Tables::EXP_SCALE[@cplexps[bin]]) : @cpl_coeffs[bin]
+              c[bin] = re * amp
+              bin += 1
+            end
+          else
+            chaos = Tables::EAC3_ECPL_CHAOS_TAB[@ecplchaos[ch][bnd]]
+            amp_eff = trans ? amp : (amp * (1.0 + 0.38 * chaos))
+            ang_curr = Tables::EAC3_ECPL_ANGLE_TAB[@ecplangle[ch][bnd]] * Math::PI
+            center_curr = 0.5 * (b_start + b_end - 1)
+
+            bin = b_start
+            while bin < b_end
+              theta = ang_curr
+              if @ecplangleintrp && @necplbnd > 1
+                if bin < center_curr && bnd > 0
+                  prev_center = 0.5 * (@ecpl_bnd_start[bnd - 1] + @ecpl_bnd_end[bnd - 1] - 1)
+                  ang_prev = Tables::EAC3_ECPL_ANGLE_TAB[@ecplangle[ch][bnd - 1]] * Math::PI
+                  diff = ang_curr - ang_prev
+                  diff -= 2.0 * Math::PI if diff > Math::PI
+                  diff += 2.0 * Math::PI if diff < -Math::PI
+                  t = (bin - prev_center) / (center_curr - prev_center)
+                  theta = ang_prev + diff * t
+                elsif bin > center_curr && bnd + 1 < @necplbnd
+                  next_center = 0.5 * (@ecpl_bnd_start[bnd + 1] + @ecpl_bnd_end[bnd + 1] - 1)
+                  ang_next = Tables::EAC3_ECPL_ANGLE_TAB[@ecplangle[ch][bnd + 1]] * Math::PI
+                  diff = ang_next - ang_curr
+                  diff -= 2.0 * Math::PI if diff > Math::PI
+                  diff += 2.0 * Math::PI if diff < -Math::PI
+                  t = (bin - center_curr) / (next_center - center_curr)
+                  theta = ang_curr + diff * t
+                end
+              end
+
+              if chaos != 0.0 && !trans
+                # LFSR unit-range pseudo-random phase jitter scaled by chaos (-1..0)
+                u = next_dither * 1.4142135623730951
+                theta += chaos * Math::PI * u
+              end
+
+              if @cplbap[bin] == 0 && dith
+                re = next_dither * Tables::EXP_SCALE[@cplexps[bin]]
+                c[bin] = re * amp_eff
+              else
+                re = @cpl_coeffs[bin]
+                im = @ecpl_quad[bin]
+                c[bin] = amp_eff * (re * Math.cos(theta) - im * Math.sin(theta))
+              end
+              bin += 1
+            end
+          end
+        end
       end
     end
 
@@ -1764,7 +1967,7 @@ module Kino::AC3
       end
     end
 
-    # ATSC A/52 §7.2.2 parametric bit allocation.
+    # ATSC A/52 §7.2.2 parametric bit allocation (delegated to shared BitAllocation).
     private def run_bit_allocation(
       *,
       start : Int32,
@@ -1781,188 +1984,28 @@ module Kino::AC3
       deltlen,
       deltba,
     ) : Nil
-      if @csnroffst == 0 && fsnroffst == 0
-        i = start
-        while i < stop
-          bap[i] = 0
-          i += 1
-        end
-        return
-      end
-
-      snroffset = (((@csnroffst - 15) << 4) + fsnroffst) << 2
-
-      # Step 1: Exponent PSD
-      i = start
-      while i < stop
-        @psd[i] = 3072 - (exps[i] << 7)
-        i += 1
-      end
-
-      # Step 2: Integrate PSD into masking bands
-      bin = start
-      band = Tables::MASK_TAB[start]
-      while bin < stop
-        lastbin = Tables::BAND_START[band] + Tables::BAND_SIZE[band]
-        lastbin = stop if lastbin > stop
-        v = @psd[bin]
-        bin += 1
-        while bin < lastbin
-          v = logadd(v, @psd[bin])
-          bin += 1
-        end
-        @bndpsd[band] = v
-        band += 1
-      end
-
-      # Step 3: Excitation function
-      bndstrt = Tables::MASK_TAB[start]
-      bndend = Tables::MASK_TAB[stop - 1] + 1
-      fastleak = 0
-      slowleak = 0
-
-      if bndstrt == 0
-        lowcomp = 0
-        lowcomp = calc_lowcomp(lowcomp, @bndpsd[0], @bndpsd[1], 0)
-        @excite[0] = @bndpsd[0] - fgain - lowcomp
-        lowcomp = calc_lowcomp(lowcomp, @bndpsd[1], @bndpsd[2], 1)
-        @excite[1] = @bndpsd[1] - fgain - lowcomp
-        begin_band = 7
-        b = 2
-        while b < 7
-          if !(stop == 7 && b == 6)
-            lowcomp = calc_lowcomp(lowcomp, @bndpsd[b], @bndpsd[b + 1], b)
-          end
-          fastleak = @bndpsd[b] - fgain
-          slowleak = @bndpsd[b] - @sgain
-          @excite[b] = fastleak - lowcomp
-          if !(stop == 7 && b == 6)
-            if @bndpsd[b] <= @bndpsd[b + 1]
-              begin_band = b + 1
-              break
-            end
-          end
-          b += 1
-        end
-
-        end1 = bndend < 22 ? bndend : 22
-        b = begin_band
-        while b < end1
-          if !(stop == 7 && b == 6)
-            lowcomp = calc_lowcomp(lowcomp, @bndpsd[b], @bndpsd[b + 1], b)
-          end
-          fastleak -= @fdecay
-          fl_cand = @bndpsd[b] - fgain
-          fastleak = fl_cand if fl_cand > fastleak
-          slowleak -= @sdecay
-          sl_cand = @bndpsd[b] - @sgain
-          slowleak = sl_cand if sl_cand > slowleak
-          ex1 = fastleak - lowcomp
-          @excite[b] = ex1 > slowleak ? ex1 : slowleak
-          b += 1
-        end
-        begin_band = 22
-      else
-        begin_band = bndstrt
-        fastleak = (@cplfleak << 8) + 768
-        slowleak = (@cplsleak << 8) + 768
-      end
-
-      b = begin_band
-      while b < bndend
-        fastleak -= @fdecay
-        fl_cand = @bndpsd[b] - fgain
-        fastleak = fl_cand if fl_cand > fastleak
-        slowleak -= @sdecay
-        sl_cand = @bndpsd[b] - @sgain
-        slowleak = sl_cand if sl_cand > slowleak
-        @excite[b] = fastleak > slowleak ? fastleak : slowleak
-        b += 1
-      end
-
-      # Step 4: Masking curve
-      b = bndstrt
-      while b < bndend
-        ex = @excite[b]
-        if @bndpsd[b] < @dbknee
-          ex += (@dbknee - @bndpsd[b]) >> 2
-        end
-        hth = Tables::HEARING_THRESH[b][fscod]
-        @mask[b] = ex > hth ? ex : hth
-        b += 1
-      end
-
-      # Step 5: Delta bit allocation (0 = reuse, 1 = new)
-      if deltbae == 0 || deltbae == 1
-        band_idx = bndstrt
-        seg = 0
-        while seg < deltnseg
-          band_idx += deltoffst[seg]
-          dba = deltba[seg]
-          delta = dba >= 4 ? (dba - 3) << 7 : (dba - 4) << 7
-          len = deltlen[seg]
-          k = 0
-          while k < len
-            @mask[band_idx] += delta if band_idx < 50
-            band_idx += 1
-            k += 1
-          end
-          seg += 1
-        end
-      end
-
-      # Step 6: Compute BAP
-      i = start
-      j = Tables::MASK_TAB[start]
-      while i < stop
-        lastbin = Tables::BAND_START[j] + Tables::BAND_SIZE[j]
-        lastbin = stop if lastbin > stop
-        m = @mask[j] - snroffset - @floor
-        m = 0 if m < 0
-        m = (m & 0x1fe0) + @floor
-        while i < lastbin
-          address = (@psd[i] - m) >> 5
-          address = 0 if address < 0
-          address = 63 if address > 63
-          bap[i] = Tables::BAP_TAB[address]
-          i += 1
-        end
-        j += 1
-      end
-    end
-
-    @[AlwaysInline]
-    private def logadd(a : Int32, b : Int32) : Int32
-      c = a - b
-      addr = (c < 0 ? -c : c) >> 1
-      addr = 255 if addr > 255
-      c >= 0 ? (a + Tables::LOG_ADD_TAB[addr]) : (b + Tables::LOG_ADD_TAB[addr])
-    end
-
-    @[AlwaysInline]
-    private def calc_lowcomp(a : Int32, b0 : Int32, b1 : Int32, bin : Int32) : Int32
-      if bin < 7
-        if (b0 + 256) == b1
-          384
-        elsif b0 > b1
-          v = a - 64
-          v > 0 ? v : 0
-        else
-          a
-        end
-      elsif bin < 20
-        if (b0 + 256) == b1
-          320
-        elsif b0 > b1
-          v = a - 64
-          v > 0 ? v : 0
-        else
-          a
-        end
-      else
-        v = a - 128
-        v > 0 ? v : 0
-      end
+      @bit_alloc.compute_bap(
+        start: start,
+        stop: stop,
+        exps: exps,
+        bap: bap,
+        fscod: fscod,
+        sdecay: @sdecay,
+        fdecay: @fdecay,
+        sgain: @sgain,
+        dbknee: @dbknee,
+        floor: @floor,
+        fgain: fgain,
+        csnroffst: @csnroffst,
+        fsnroffst: fsnroffst,
+        cplfleak: @cplfleak,
+        cplsleak: @cplsleak,
+        deltbae: deltbae,
+        deltnseg: deltnseg,
+        deltoffst: deltoffst,
+        deltlen: deltlen,
+        deltba: deltba,
+      )
     end
 
     # Decodes mantissas and applies exponent scaling for bins [start...stop].

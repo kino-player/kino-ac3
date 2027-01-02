@@ -12,6 +12,7 @@ module Kino::AC3
     @fft_re = StaticArray(Float64, 128).new(0.0)
     @fft_im = StaticArray(Float64, 128).new(0.0)
     @dct_out = StaticArray(Float64, 256).new(0.0)
+    @mdct_in = StaticArray(Float64, 256).new(0.0)
     @x_even = StaticArray(Float64, 128).new(0.0)
     @x_odd = StaticArray(Float64, 128).new(0.0)
     @dct_s1 = StaticArray(Float64, 128).new(0.0)
@@ -70,6 +71,42 @@ module Kino::AC3
         delay[i + 128] = y3 * win[127 - i]
 
         i += 1
+      end
+    end
+
+    # Computes 512-point forward long MDCT (exact mathematical dual of `imdct_512`).
+    # Windows `[delay[0...256], input[0...256]]` with the 512-point symmetric KBD window,
+    # writes 256 spectral coefficients into `coeffs[0...256]`, and copies `input[0...256]`
+    # into `delay[0...256]`.
+    def mdct_512(
+      input : Pointer(Float64),
+      delay : Pointer(Float64),
+      coeffs : Pointer(Float64),
+    ) : Nil
+      win = Tables::KBD_WINDOW.to_unsafe
+      f = @mdct_in.to_unsafe
+
+      # Windowed 512-sample block:
+      #   u[0..255]   = delay[n] * win[n]
+      #   u[256..511] = input[n - 256] * win[511 - n]
+      # Fold into 256-point DCT-IV input matching A/52 §7.9.4 cosine symmetries:
+      #   f[i]       = u[384 + i] + u[383 - i]   (i = 0..127)
+      #   f[128 + i] = -u[i] + u[255 - i]        (i = 0..127)
+      i = 0
+      while i < 128
+        f[i] = input[128 + i] * win[127 - i] + input[127 - i] * win[128 + i]
+        f[128 + i] = -delay[i] * win[i] + delay[255 - i] * win[255 - i]
+        i += 1
+      end
+
+      dct4_256(f, coeffs)
+
+      scale = 1.0 / 256.0
+      k = 0
+      while k < 256
+        coeffs[k] = coeffs[k] * scale
+        delay[k] = input[k]
+        k += 1
       end
     end
 

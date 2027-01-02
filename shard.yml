@@ -1,6 +1,6 @@
 name: kino-ac3
 version: 0.1.0
-description: Pure-Crystal ATSC A/52 (AC-3 / E-AC-3 / Dolby Digital Plus) audio decoder
+description: Pure-Crystal ATSC A/52 (AC-3 / E-AC-3 / Dolby Digital Plus) audio decoder and AC-3 encoder
 crystal: ">= 1.19.1"
 license: MIT
 authors:

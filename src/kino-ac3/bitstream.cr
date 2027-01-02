@@ -67,4 +67,64 @@ module Kino::AC3
       @bit_pos += n
     end
   end
+
+  # MSB-first bitstream writer over a pre-allocated AC-3 frame byte slice.
+  class BitWriter
+    getter bit_pos : Int32 = 0
+    @data : Bytes
+    @total_bits : Int32
+
+    def initialize(@data : Bytes)
+      @total_bits = @data.size * 8
+    end
+
+    def bits_remaining : Int32
+      @total_bits - @bit_pos
+    end
+
+    def write_bit(bit : Int32) : Nil
+      if @bit_pos >= @total_bits
+        raise Error.new("AC-3 bitstream writer overflow")
+      end
+      if (bit & 1) != 0
+        byte_idx = @bit_pos >> 3
+        bit_idx = 7 - (@bit_pos & 7)
+        @data[byte_idx] = @data[byte_idx] | (1_u8 << bit_idx)
+      end
+      @bit_pos += 1
+    end
+
+    def write_bool(val : Bool) : Nil
+      write_bit(val ? 1 : 0)
+    end
+
+    def write_bits(val : Int32, n : Int32) : Nil
+      return if n == 0
+      if @bit_pos + n > @total_bits
+        raise Error.new("AC-3 bitstream writer overflow (need #{n} bits, have #{bits_remaining})")
+      end
+
+      remaining = n
+      while remaining > 0
+        byte_idx = @bit_pos >> 3
+        bit_offset = @bit_pos & 7
+        avail = 8 - bit_offset
+        take = remaining < avail ? remaining : avail
+        shift_src = remaining - take
+        mask = (1 << take) - 1
+        chunk = ((val >> shift_src) & mask).to_u8
+        shift_dst = avail - take
+        @data[byte_idx] = @data[byte_idx] | (chunk << shift_dst)
+        @bit_pos += take
+        remaining -= take
+      end
+    end
+
+    def zero_pad_to(target_bit : Int32) : Nil
+      if target_bit < @bit_pos || target_bit > @total_bits
+        raise Error.new("Invalid zero_pad_to target #{target_bit} (current #{@bit_pos}, total #{@total_bits})")
+      end
+      @bit_pos = target_bit
+    end
+  end
 end

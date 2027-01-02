@@ -1,5 +1,6 @@
 module Kino::AC3
-  # Streaming ATSC A/52 AC-3 decoder operating directly on any Crystal `IO`.
+  # Streaming ATSC A/52 AC-3 & E-AC-3 (Dolby Digital / Dolby Digital Plus) decoder
+  # operating directly on any Crystal `IO`.
   class Decoder
     getter sample_rate : Int32 = 0
     getter channels : Int32 = 0
@@ -7,6 +8,11 @@ module Kino::AC3
     getter bitrate : Int32 = 0
     getter acmod : Int32 = 0
     getter? lfeon : Bool = false
+    getter? eac3 : Bool = false
+    getter strmtyp : Int32 = 0
+    getter substreamid : Int32 = 0
+    getter num_blocks : Int32 = 6
+    getter chanmap : UInt16 = 0_u16
     getter current_frame : Int64 = 0_i64
 
     @io : IO
@@ -37,6 +43,11 @@ module Kino::AC3
       @bitrate = info.bitrate
       @acmod = info.acmod
       @lfeon = info.lfeon
+      @eac3 = info.eac3?
+      @strmtyp = info.strmtyp
+      @substreamid = info.substreamid
+      @num_blocks = info.num_blocks
+      @chanmap = info.chanmap
       @pending_frame = frame
     end
 
@@ -101,12 +112,13 @@ module Kino::AC3
       end
 
       @pcm_buf = @frame_decoder.decode_frame(frame, downmix_stereo: @downmix_stereo)
-      @pcm_frames = FrameDecoder::SAMPLES_PER_FRAME
+      info = @frame_decoder.last_info
+      @pcm_frames = info ? (info.num_blocks * FrameDecoder::SAMPLES_PER_BLOCK) : FrameDecoder::SAMPLES_PER_FRAME
       @pcm_cursor = 0
       true
     end
 
-    # Scans the IO for the next valid 0x0B 0x77 AC-3 frame and reads all its bytes.
+    # Scans the IO for the next valid 0x0B 0x77 AC-3 or E-AC-3 frame and reads all its bytes.
     private def read_next_sync_frame! : Bytes?
       prev_is_0b = false
       header = Bytes.new(7, 0_u8)
@@ -118,17 +130,41 @@ module Kino::AC3
         if prev_is_0b && b == 0x77_u8
           header[0] = 0x0B_u8
           header[1] = 0x77_u8
-          # Read remaining 5 bytes of SyncInfo + start of BSI (fscod, frmsizecod, bsid)
+          # Read remaining 5 bytes of SyncInfo + start of BSI
           if read_exact(header[2, 5])
-            fscod = (header[4] >> 6).to_i32
-            frmsizecod = (header[4] & 0x3F_u8).to_i32
             bsid = (header[5] >> 3).to_i32
-            if fscod < 3 && frmsizecod < 38 && bsid <= 8
-              frame_bytes = Tables::FRAME_SIZE_WORDS[frmsizecod][fscod] * 2
+            frame_bytes = 0
+            valid = false
+            skip_dependent = false
+
+            if bsid <= 10
+              fscod = (header[4] >> 6).to_i32
+              frmsizecod = (header[4] & 0x3F_u8).to_i32
+              if fscod < 3 && frmsizecod < 38
+                frame_bytes = Tables::FRAME_SIZE_WORDS[frmsizecod][fscod] * 2
+                valid = true
+              end
+            elsif bsid <= 16
+              strmtyp = (header[2] >> 6).to_i32
+              frmsiz = (((header[2] & 0x07_u8).to_i32 << 8) | header[3].to_i32)
+              fscod = (header[4] >> 6).to_i32
+              fscod2 = ((header[4] >> 4) & 0x03_u8).to_i32
+              if strmtyp < 3 && !(fscod == 3 && fscod2 == 3)
+                frame_bytes = (frmsiz + 1) * 2
+                if frame_bytes >= 7
+                  valid = true
+                  skip_dependent = (strmtyp == 1)
+                end
+              end
+            end
+
+            if valid
               frame = Bytes.new(frame_bytes, 0_u8)
               frame[0, 7].copy_from(header)
               if read_exact(frame[7, frame_bytes - 7])
-                return frame
+                return frame unless skip_dependent
+                prev_is_0b = false
+                next
               else
                 return nil
               end

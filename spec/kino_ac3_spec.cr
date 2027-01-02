@@ -267,5 +267,159 @@ describe Kino::AC3 do
         corr.should be > 0.98
       end
     end
+
+    describe "E-AC-3 (Dolby Digital Plus)" do
+      it "parses E-AC-3 header fields (bsid=16, strmtyp, substreamid, num_blocks, acmod, lfeon)" do
+        eac3 = run_ffmpeg([
+          "-v", "error",
+          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2",
+          "-ac", "2", "-c:a", "eac3", "-b:a", "192k", "-f", "eac3", "pipe:1",
+        ])
+
+        info = Kino::AC3::FrameDecoder.parse_header(eac3)
+        info.eac3?.should be_true
+        info.bsid.should eq(16)
+        info.strmtyp.should eq(0)
+        info.substreamid.should eq(0)
+        info.sample_rate.should eq(48000)
+        info.acmod.should eq(2)
+        info.lfeon.should be_false
+        info.num_blocks.should eq(6)
+        info.source_channels.should eq(2)
+      end
+
+      it "decodes ffmpeg-encoded mono E-AC-3 with > 0.98 waveform correlation" do
+        eac3 = run_ffmpeg([
+          "-v", "error",
+          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.5",
+          "-c:a", "eac3", "-b:a", "96k", "-f", "eac3", "pipe:1",
+        ])
+
+        ref_bytes = IO::Memory.new
+        status = Process.run(
+          "ffmpeg",
+          ["-v", "error", "-drc_scale", "0", "-f", "eac3", "-i", "pipe:0", "-f", "f32le", "pipe:1"],
+          input: IO::Memory.new(eac3),
+          output: ref_bytes,
+          error: IO::Memory.new,
+        )
+        status.success?.should be_true
+        ref = bytes_to_f32(ref_bytes.to_slice)
+
+        decoded = Kino::AC3.decode(eac3, downmix_stereo: false)
+        decoded.sample_rate.should eq(48000)
+        decoded.channels.should eq(1)
+        decoded.source_channels.should eq(1)
+        decoded.frames.should eq(ref.size)
+
+        corr = correlation(decoded.samples, ref)
+        corr.should be > 0.98
+      end
+
+      it "decodes ffmpeg-encoded stereo E-AC-3 (48 kHz, 44.1 kHz, 32 kHz) with > 0.98 correlation" do
+        [48000, 44100, 32000].each do |sr|
+          eac3 = run_ffmpeg([
+            "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=#{sr}:duration=0.5",
+            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=#{sr}:duration=0.5",
+            "-filter_complex", "[0:a][1:a]amerge=inputs=2[a]",
+            "-map", "[a]",
+            "-c:a", "eac3", "-b:a", "192k", "-f", "eac3", "pipe:1",
+          ])
+
+          ref_bytes = IO::Memory.new
+          status = Process.run(
+            "ffmpeg",
+            ["-v", "error", "-drc_scale", "0", "-f", "eac3", "-i", "pipe:0", "-f", "f32le", "pipe:1"],
+            input: IO::Memory.new(eac3),
+            output: ref_bytes,
+            error: IO::Memory.new,
+          )
+          status.success?.should be_true
+          ref = bytes_to_f32(ref_bytes.to_slice)
+
+          decoded = Kino::AC3.decode(eac3, downmix_stereo: true)
+          decoded.sample_rate.should eq(sr)
+          decoded.channels.should eq(2)
+          decoded.source_channels.should eq(2)
+          decoded.samples.size.should eq(ref.size)
+
+          corr = correlation(decoded.samples, ref)
+          corr.should be > 0.98
+        end
+      end
+
+      it "decodes ffmpeg-encoded 5.1 E-AC-3 (native 6-ch & stereo downmix) with > 0.98 correlation" do
+        eac3 = run_ffmpeg([
+          "-v", "error",
+          "-f", "lavfi", "-i", "aevalsrc=0.4*sin(2*PI*330*t)|0.4*sin(2*PI*440*t)|0.4*sin(2*PI*550*t)|0.4*sin(2*PI*60*t)|0.3*sin(2*PI*660*t)|0.3*sin(2*PI*770*t):s=48000:d=0.5:c=5.1",
+          "-c:a", "eac3", "-b:a", "384k", "-f", "eac3", "pipe:1",
+        ])
+
+        ref6_bytes = IO::Memory.new
+        status = Process.run(
+          "ffmpeg",
+          ["-v", "error", "-drc_scale", "0", "-f", "eac3", "-i", "pipe:0", "-f", "f32le", "pipe:1"],
+          input: IO::Memory.new(eac3),
+          output: ref6_bytes,
+          error: IO::Memory.new,
+        )
+        status.success?.should be_true
+        ref6 = bytes_to_f32(ref6_bytes.to_slice)
+
+        dec6 = Kino::AC3.decode(eac3, downmix_stereo: false)
+        dec6.sample_rate.should eq(48000)
+        dec6.channels.should eq(6)
+        dec6.source_channels.should eq(6)
+        dec6.samples.size.should eq(ref6.size)
+
+        corr6 = correlation(dec6.samples, ref6)
+        corr6.should be > 0.98
+
+        ref2_bytes = IO::Memory.new
+        status2 = Process.run(
+          "ffmpeg",
+          ["-v", "error", "-drc_scale", "0", "-f", "eac3", "-i", "pipe:0", "-ac", "2", "-f", "f32le", "pipe:1"],
+          input: IO::Memory.new(eac3),
+          output: ref2_bytes,
+          error: IO::Memory.new,
+        )
+        status2.success?.should be_true
+        ref2 = bytes_to_f32(ref2_bytes.to_slice)
+
+        dec2 = Kino::AC3.decode(eac3, downmix_stereo: true)
+        dec2.channels.should eq(2)
+        dec2.source_channels.should eq(6)
+        dec2.samples.size.should eq(ref2.size)
+
+        corr2 = correlation(dec2.samples, ref2)
+        corr2.should be > 0.98
+      end
+
+      it "supports streaming Decoder#read and #seek on E-AC-3" do
+        eac3 = run_ffmpeg([
+          "-v", "error",
+          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.3",
+          "-ac", "2", "-c:a", "eac3", "-b:a", "192k", "-f", "eac3", "pipe:1",
+        ])
+
+        full = Kino::AC3.decode(eac3, downmix_stereo: true)
+
+        dec = Kino::AC3::Decoder.new(IO::Memory.new(eac3), downmix_stereo: true)
+        dec.eac3?.should be_true
+        dec.sample_rate.should eq(48000)
+        dec.channels.should eq(2)
+
+        chunk = Slice(Float32).new(500 * 2, 0.0_f32)
+        dec.read(chunk).should eq(500)
+        chunk.should eq(full.samples[0, 1000])
+
+        dec.seek(2000_i64)
+        dec.current_frame.should eq(2000_i64)
+        after = Slice(Float32).new(300 * 2, 0.0_f32)
+        dec.read(after).should eq(300)
+        after.should eq(full.samples[2000 * 2, 300 * 2])
+      end
+    end
   end
 end

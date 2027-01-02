@@ -59,6 +59,75 @@ module Kino::AC3
     # Surround mix level (Table 5.10): -3.0 dB, -6.0 dB, -inf, reserved (-6.0 dB)
     SURMIXLEV = StaticArray[0.7071067811865476, 0.5, 0.0, 0.5]
 
+    # E-AC-3 3-bit mix level table (A/52 Annex E Table E.8):
+    # +3.0 dB, +1.5 dB, 0.0 dB, -1.5 dB, -3.0 dB, -4.5 dB, -6.0 dB, -inf
+    EAC3_MIXLEV = StaticArray[
+      1.4142135623730951,
+      1.1892071150027210,
+      1.0,
+      0.8408964152537145,
+      0.7071067811865476,
+      0.5946035575013605,
+      0.5,
+      0.0,
+    ]
+
+    # E-AC-3 blocks per frame indexed by numblkscod (0..3)
+    EAC3_NUM_BLOCKS = StaticArray[1, 2, 3, 6]
+
+    # E-AC-3 default coupling band structure (A/52E Table E.16)
+    EAC3_DEF_CPL_BND_STRC = StaticArray[
+      false, false, false, false, false, false, false, false, true,
+      false, true, true, false, true, true, true, true, true,
+    ]
+
+    # E-AC-3 default SPX band structure (A/52E Table E.15)
+    EAC3_DEF_SPX_BND_STRC = StaticArray[
+      false, false, false, false, false, false, false, false,
+      true, false, true, false, true, false, true, false, true,
+    ]
+
+    # E-AC-3 6-block frame exponent strategy table (A/52E Table E.14)
+    # 0=REUSE, 1=D15, 2=D25, 3=D45
+    # Bits 4..0 of index correspond to whether blocks 1..5 carry new exponents;
+    # run length 1 -> D45 (3), run length 2 -> D25 (2), run length >= 3 -> D15 (1).
+    EAC3_FRM_EXPSTR = begin
+      tbl = StaticArray(StaticArray(Int32, 6), 32).new { StaticArray[0, 0, 0, 0, 0, 0] }
+      32.times do |idx|
+        row = StaticArray[0, 0, 0, 0, 0, 0]
+        # Build mask of blocks with new exponents (block 0 always has new exponents)
+        new_blk = StaticArray(Bool, 6).new(false)
+        new_blk[0] = true
+        5.times do |b|
+          new_blk[b + 1] = ((idx >> (4 - b)) & 1) != 0
+        end
+
+        blk = 0
+        while blk < 6
+          run = 1
+          while blk + run < 6 && !new_blk[blk + run]
+            run += 1
+          end
+          row[blk] = case run
+                     when 1    then 3 # D45
+                     when 2, 3 then 2 # D25
+                     else           1 # D15
+                     end
+          blk += run
+        end
+        tbl[idx] = row
+      end
+      tbl
+    end
+
+    # E-AC-3 AHT GAQ gain codes -> bits per 6-sample mantissa group (A/52E Table E.20)
+    # 0 = 0 bits, 1 = 1-bit VQ (9 bits/6), 2 = 1.67-bit VQ (10 bits/6), 3..6 = 2..5 bits
+    EAC3_AHT_BAP_BITS = StaticArray[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+    # E-AC-3 GAQ gain values for 3-level, 5-level, 7-level, 15-level, etc. (A/52E §E.3.3.2)
+    EAC3_GAQ_LEVELS = StaticArray[0, 3, 5, 7, 9, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383]
+    EAC3_GAQ_BITS   = StaticArray[0, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+
     # Bit allocation tables (ATSC A/52 §7.2)
     SLOW_DECAY = StaticArray[0x0f, 0x11, 0x13, 0x15]
     FAST_DECAY = StaticArray[0x3f, 0x53, 0x67, 0x7b]

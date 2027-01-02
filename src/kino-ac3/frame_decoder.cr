@@ -1,5 +1,5 @@
 module Kino::AC3
-  # Parsed AC-3 SyncInfo + BSI frame header.
+  # Parsed AC-3 / E-AC-3 SyncInfo + BSI frame header.
   struct FrameInfo
     getter sample_rate : Int32
     getter fscod : Int32
@@ -18,6 +18,16 @@ module Kino::AC3
     getter source_channels : Int32
     getter bsi_end_bit : Int32
 
+    # E-AC-3 (ATSC A/52 Annex E) fields
+    getter? eac3 : Bool
+    getter strmtyp : Int32
+    getter substreamid : Int32
+    getter num_blocks : Int32
+    getter numblkscod : Int32
+    getter chanmap : UInt16
+    getter lorocmixlev : Float64
+    getter lorosurmixlev : Float64
+
     def initialize(
       @sample_rate : Int32,
       @fscod : Int32,
@@ -35,6 +45,14 @@ module Kino::AC3
       @nfchans : Int32,
       @source_channels : Int32,
       @bsi_end_bit : Int32,
+      @eac3 : Bool = false,
+      @strmtyp : Int32 = 0,
+      @substreamid : Int32 = 0,
+      @num_blocks : Int32 = 6,
+      @numblkscod : Int32 = 3,
+      @chanmap : UInt16 = 0_u16,
+      @lorocmixlev : Float64 = 0.7071067811865476,
+      @lorosurmixlev : Float64 = 0.7071067811865476,
     )
     end
   end
@@ -131,6 +149,51 @@ module Kino::AC3
     # 16-bit LFSR for dithering (ATSC A/52 §7.3.4)
     @lfsr : UInt16 = 0x0001_u16
 
+    # E-AC-3 frame-scoped state
+    @eac3_expstre : Bool = true
+    @eac3_ahte : Bool = false
+    @eac3_snroffststr : Int32 = 0
+    @eac3_transproce : Bool = false
+    @eac3_blkswe : Bool = true
+    @eac3_dithflage : Bool = true
+    @eac3_bamode : Bool = true
+    @eac3_frmfgaincode : Bool = true
+    @eac3_dbaflde : Bool = true
+    @eac3_skipflde : Bool = true
+    @eac3_spxattene : Bool = false
+    @eac3_cplinu = StaticArray(Bool, 6).new(false)
+    @eac3_cplstre = StaticArray(Bool, 6).new(false)
+    @eac3_cplexpstr = StaticArray(Int32, 6).new(EXP_REUSE)
+    @eac3_chexpstr = Array(Array(Int32)).new(6) { Array(Int32).new(5, EXP_REUSE) }
+    @eac3_lfeexpstr = StaticArray(Int32, 6).new(EXP_REUSE)
+    @eac3_frmcsnroffst : Int32 = 0
+    @eac3_frmfsnroffst : Int32 = 0
+    @eac3_firstcplcos = StaticArray(Bool, 5).new(true)
+    @eac3_firstcplleak : Bool = true
+    @eac3_firstspxcos = StaticArray(Bool, 5).new(true)
+
+    # E-AC-3 AHT state
+    @eac3_cplahtinu : Bool = false
+    @eac3_chahtinu = StaticArray(Bool, 5).new(false)
+    @eac3_lfeahtinu : Bool = false
+    @eac3_aht_cpl = Array(Array(Float64)).new(6) { Array(Float64).new(256, 0.0) }
+    @eac3_aht_ch = Array(Array(Array(Float64))).new(6) { Array(Array(Float64)).new(6) { Array(Float64).new(256, 0.0) } }
+
+    # E-AC-3 Spectral Extension (SPX) state
+    @spxinu : Bool = false
+    @chinspx = StaticArray(Bool, 5).new(false)
+    @spx_copy_start_bin : Int32 = 0
+    @spx_begin_bin : Int32 = 0
+    @spx_end_bin : Int32 = 0
+    @nspxsubnd : Int32 = 0
+    @nspxbnds : Int32 = 0
+    @spxbndstrc = StaticArray(Bool, 17).new(false)
+    @spxbndsz = StaticArray(Int32, 17).new(0)
+    @spxblnd = StaticArray(Float64, 5).new(0.0)
+    @spxco = Array(Array(Float64)).new(5) { Array(Float64).new(17, 0.0) }
+    @spx_noise_blend = StaticArray(Float64, 5).new(0.0)
+    @spx_signal_blend = StaticArray(Float64, 5).new(0.0)
+
     # Last parsed frame info
     getter last_info : FrameInfo? = nil
 
@@ -140,7 +203,7 @@ module Kino::AC3
       @last_info = nil
     end
 
-    # Parses SyncInfo + BSI from the beginning of an AC-3 frame.
+    # Parses SyncInfo + BSI from the beginning of an AC-3 or E-AC-3 frame.
     def self.parse_header(data : Bytes) : FrameInfo
       if data.size < 7
         raise Error.new("AC-3 frame too short (#{data.size} bytes)")
@@ -148,6 +211,13 @@ module Kino::AC3
 
       if data[0] != 0x0B_u8 || data[1] != 0x77_u8
         raise Error.new("Invalid AC-3 sync word: 0x#{data[0].to_s(16)} 0x#{data[1].to_s(16)}")
+      end
+
+      bsid_peek = (data[5] >> 3).to_i32
+      if bsid_peek > 10 && bsid_peek <= 16
+        return parse_eac3_header(data)
+      elsif bsid_peek > 16
+        raise Error.new("Unsupported AC-3/E-AC-3 bitstream ID bsid=#{bsid_peek}")
       end
 
       br = BitReader.new(data)
@@ -168,8 +238,13 @@ module Kino::AC3
       bitrate = Tables::BITRATES[frmsizecod >> 1] * 1000
 
       bsid = br.read_bits(5)
-      if bsid > 8
-        raise Error.new("Unsupported AC-3 bitstream ID bsid=#{bsid} (expected 0..8)")
+      if bsid > 10
+        raise Error.new("Unsupported AC-3 bitstream ID bsid=#{bsid} (expected 0..10)")
+      end
+      if bsid == 9
+        sample_rate //= 2
+      elsif bsid == 10
+        sample_rate //= 4
       end
 
       bsmod = br.read_bits(3)
@@ -243,10 +318,187 @@ module Kino::AC3
         nfchans: nfchans,
         source_channels: source_channels,
         bsi_end_bit: br.bit_pos,
+        lorocmixlev: Tables::CMIXLEV[cmixlev],
+        lorosurmixlev: Tables::SURMIXLEV[surmixlev],
       )
     end
 
-    # Decodes a single complete AC-3 frame (1536 PCM frames) into interleaved `Float32` samples.
+    # Parses E-AC-3 (ATSC A/52 Annex E) SyncInfo + BSI.
+    def self.parse_eac3_header(data : Bytes) : FrameInfo
+      br = BitReader.new(data)
+      br.skip_bits(16) # syncword 0x0B77
+
+      strmtyp = br.read_bits(2)
+      if strmtyp == 3
+        raise Error.new("Invalid E-AC-3 strmtyp=3")
+      end
+      substreamid = br.read_bits(3)
+      frmsiz = br.read_bits(11)
+      frame_bytes = (frmsiz + 1) * 2
+
+      fscod = br.read_bits(2)
+      if fscod == 3
+        fscod2 = br.read_bits(2)
+        if fscod2 >= 3
+          raise Error.new("Invalid E-AC-3 fscod2=#{fscod2}")
+        end
+        sample_rate = Tables::SAMPLE_RATES[fscod2] // 2
+        eff_fscod = fscod2
+        numblkscod = 3
+      else
+        numblkscod = br.read_bits(2)
+        sample_rate = Tables::SAMPLE_RATES[fscod]
+        eff_fscod = fscod
+      end
+      num_blocks = Tables::EAC3_NUM_BLOCKS[numblkscod]
+
+      acmod = br.read_bits(3)
+      lfeon = br.read_bool
+      bsid = br.read_bits(5)
+      if bsid <= 10 || bsid > 16
+        raise Error.new("Invalid E-AC-3 bitstream ID bsid=#{bsid} (expected 11..16)")
+      end
+
+      dialnorm = br.read_bits(5)
+      br.skip_bits(8) if br.read_bool # compre
+      if acmod == 0
+        br.skip_bits(5)                 # dialnorm2
+        br.skip_bits(8) if br.read_bool # compr2e
+      end
+
+      chanmap = 0_u16
+      if strmtyp == 1 && br.read_bool # chanmape
+        chanmap = br.read_bits(16).to_u16
+      end
+
+      lorocmixlev = Tables::EAC3_MIXLEV[4]   # -3.0 dB default
+      lorosurmixlev = Tables::EAC3_MIXLEV[4] # -3.0 dB default
+      cmixlev = 0
+      surmixlev = 0
+      bsmod = 0
+      dsurmod = 0
+
+      if br.read_bool # mixmdate
+        if acmod > 2
+          br.skip_bits(2) # dmixmod
+        end
+        if (acmod & 1) != 0 && acmod > 2
+          br.skip_bits(3) # ltrtcmixlev
+          loro_c = br.read_bits(3)
+          lorocmixlev = Tables::EAC3_MIXLEV[loro_c]
+        end
+        if (acmod & 4) != 0
+          br.skip_bits(3) # ltrtsurmixlev
+          loro_s = br.read_bits(3)
+          lorosurmixlev = Tables::EAC3_MIXLEV[loro_s]
+        end
+        if lfeon && br.read_bool # lfemixlevcode
+          br.skip_bits(5)        # lfemixlevcod
+        end
+        if strmtyp == 0
+          br.skip_bits(6) if br.read_bool # pgmscle
+          if acmod == 0
+            br.skip_bits(6) if br.read_bool # pgmscl2e
+          end
+          br.skip_bits(6) if br.read_bool # extpgmscle
+          mixdef = br.read_bits(2)
+          case mixdef
+          when 1
+            br.skip_bits(5)
+          when 2
+            br.skip_bits(12)
+          when 3
+            mixdeflen = br.read_bits(5)
+            br.skip_bits((mixdeflen + 2) * 8)
+          end
+          if acmod < 2
+            br.skip_bits(14) if br.read_bool # paninfoe
+            if acmod == 0
+              br.skip_bits(14) if br.read_bool # paninfo2e
+            end
+          end
+          if br.read_bool # frmmixcfginfoe
+            if numblkscod == 0
+              br.skip_bits(5)
+            else
+              num_blocks.times do
+                br.skip_bits(5) if br.read_bool
+              end
+            end
+          end
+        end
+      end
+
+      if br.read_bool # infomdate
+        bsmod = br.read_bits(3)
+        br.skip_bits(2) # copyrightb + origbs
+        if acmod == 2
+          dsurmod = br.read_bits(2)
+          br.skip_bits(2) # dheadphonmod
+        end
+        if acmod >= 6
+          br.skip_bits(2) # dsurexmod
+        end
+        br.skip_bits(8) if br.read_bool # audprodie
+        if acmod == 0
+          br.skip_bits(8) if br.read_bool # audprodi2e
+        end
+        if fscod < 3
+          br.skip_bits(1) # sourcefscod
+        end
+      end
+
+      if strmtyp == 0 && numblkscod != 3
+        br.skip_bits(1) # convsync
+      end
+
+      if strmtyp == 2
+        blkid = (numblkscod == 3) ? 1 : br.read_bit
+        if blkid == 1
+          br.skip_bits(6) # frmsizecod
+        end
+      end
+
+      if br.read_bool # addbsie
+        addbsil = br.read_bits(6)
+        br.skip_bits((addbsil + 1) * 8)
+      end
+
+      nfchans = Tables::NFCHANS[acmod]
+      source_channels = nfchans + (lfeon ? 1 : 0)
+      samples_in_frame = num_blocks * SAMPLES_PER_BLOCK
+      bitrate = ((frame_bytes.to_i64 * 8 * sample_rate) // samples_in_frame).to_i32
+
+      FrameInfo.new(
+        sample_rate: sample_rate,
+        fscod: eff_fscod,
+        frmsizecod: frmsiz,
+        frame_bytes: frame_bytes,
+        bitrate: bitrate,
+        bsid: bsid,
+        bsmod: bsmod,
+        acmod: acmod,
+        cmixlev: cmixlev,
+        surmixlev: surmixlev,
+        dsurmod: dsurmod,
+        lfeon: lfeon,
+        dialnorm: dialnorm,
+        nfchans: nfchans,
+        source_channels: source_channels,
+        bsi_end_bit: br.bit_pos,
+        eac3: true,
+        strmtyp: strmtyp,
+        substreamid: substreamid,
+        num_blocks: num_blocks,
+        numblkscod: numblkscod,
+        chanmap: chanmap,
+        lorocmixlev: lorocmixlev,
+        lorosurmixlev: lorosurmixlev,
+      )
+    end
+
+    # Decodes a single complete AC-3 or E-AC-3 frame into interleaved `Float32` samples.
+    # AC-3 frames always yield 1536 PCM frames; E-AC-3 frames yield `num_blocks * 256` PCM frames.
     # When `downmix_stereo: true`, outputs 2 channels (Lo/Ro stereo downmix).
     # When `downmix_stereo: false`, outputs `source_channels` in standard SMPTE/WAV channel order.
     def decode_frame(data : Bytes, *, downmix_stereo : Bool = true) : Slice(Float32)
@@ -256,6 +508,10 @@ module Kino::AC3
       end
 
       @last_info = info
+      if info.eac3?
+        return decode_eac3_frame(data, info, downmix_stereo: downmix_stereo)
+      end
+
       br = BitReader.new(data[0, info.frame_bytes])
       br.skip_bits(info.bsi_end_bit)
 
@@ -276,6 +532,861 @@ module Kino::AC3
       end
 
       output
+    end
+
+    private def decode_eac3_frame(data : Bytes, info : FrameInfo, *, downmix_stereo : Bool) : Slice(Float32)
+      br = BitReader.new(data[0, info.frame_bytes])
+      br.skip_bits(info.bsi_end_bit)
+
+      out_channels = downmix_stereo ? 2 : info.source_channels
+      total_samples = info.num_blocks * SAMPLES_PER_BLOCK
+      output = Slice(Float32).new(total_samples * out_channels, 0.0_f32)
+
+      # Reset frame-scoped state
+      @blksw.fill(false)
+      @dithflag.fill(true)
+      @cplinu = false
+      @phsflginu = false
+      @chincpl.fill(false)
+      @spxinu = false
+      @chinspx.fill(false)
+      @cpldeltbae = 2
+      @deltbae.fill(2)
+      @rematflg.fill(false)
+      @eac3_firstcplcos.fill(true)
+      @eac3_firstcplleak = true
+      @eac3_firstspxcos.fill(true)
+      @eac3_cplahtinu = false
+      @eac3_chahtinu.fill(false)
+      @eac3_lfeahtinu = false
+
+      # Default bit allocation parameters (used when bamode == false)
+      @sdecay = Tables::SLOW_DECAY[2]
+      @fdecay = Tables::FAST_DECAY[1]
+      @sgain = Tables::SLOW_GAIN[1]
+      @dbknee = Tables::DB_PER_BIT[2]
+      @floor = Tables::FLOOR_TAB[7]
+      @cplfgain = Tables::FAST_GAIN[4]
+      @fgain.fill(Tables::FAST_GAIN[4])
+      @lfefgain = Tables::FAST_GAIN[4]
+
+      decode_eac3_audfrm(br, info)
+
+      info.num_blocks.times do |blk|
+        decode_eac3_audio_block(br, info, blk)
+        write_block_pcm(output, blk, info, downmix_stereo)
+      end
+
+      output
+    end
+
+    private def decode_eac3_audfrm(br : BitReader, info : FrameInfo) : Nil
+      nfchans = info.nfchans
+      acmod = info.acmod
+      lfeon = info.lfeon
+      num_blocks = info.num_blocks
+
+      if info.numblkscod == 3
+        @eac3_expstre = br.read_bool
+        @eac3_ahte = br.read_bool
+      else
+        @eac3_expstre = true
+        @eac3_ahte = false
+      end
+
+      @eac3_snroffststr = br.read_bits(2)
+      @eac3_transproce = br.read_bool
+      @eac3_blkswe = br.read_bool
+      @eac3_dithflage = br.read_bool
+      @eac3_bamode = br.read_bool
+      @eac3_frmfgaincode = br.read_bool
+      @eac3_dbaflde = br.read_bool
+      @eac3_skipflde = br.read_bool
+      @eac3_spxattene = br.read_bool
+
+      # Coupling strategy flags across blocks
+      if acmod > 1
+        @eac3_cplstre[0] = true
+        @eac3_cplinu[0] = br.read_bool
+        blk = 1
+        while blk < num_blocks
+          @eac3_cplstre[blk] = br.read_bool
+          if @eac3_cplstre[blk]
+            @eac3_cplinu[blk] = br.read_bool
+          else
+            @eac3_cplinu[blk] = @eac3_cplinu[blk - 1]
+          end
+          blk += 1
+        end
+      else
+        num_blocks.times do |blk|
+          @eac3_cplstre[blk] = false
+          @eac3_cplinu[blk] = false
+        end
+      end
+
+      # Exponent strategy data (always in audfrm for E-AC-3)
+      # When expstre == false (only possible when num_blocks == 6), 5-bit table-coded
+      # strategies (EAC3_FRM_EXPSTR) are used for coupling and each fbw channel.
+      # When expstre == true, explicit 2-bit per-block strategies are sent.
+      if !@eac3_expstre
+        any_cpl = false
+        num_blocks.times { |blk| any_cpl = true if @eac3_cplinu[blk] }
+        if any_cpl
+          code = br.read_bits(5)
+          6.times { |blk| @eac3_cplexpstr[blk] = @eac3_cplinu[blk] ? Tables::EAC3_FRM_EXPSTR[code][blk] : EXP_REUSE }
+        else
+          6.times { |blk| @eac3_cplexpstr[blk] = EXP_REUSE }
+        end
+
+        nfchans.times do |ch|
+          code = br.read_bits(5)
+          6.times { |blk| @eac3_chexpstr[blk][ch] = Tables::EAC3_FRM_EXPSTR[code][blk] }
+        end
+
+        if lfeon
+          6.times { |blk| @eac3_lfeexpstr[blk] = br.read_bit }
+        end
+      else
+        num_blocks.times do |blk|
+          @eac3_cplexpstr[blk] = @eac3_cplinu[blk] ? br.read_bits(2) : EXP_REUSE
+          nfchans.times do |ch|
+            @eac3_chexpstr[blk][ch] = br.read_bits(2)
+          end
+        end
+
+        if lfeon
+          num_blocks.times do |blk|
+            @eac3_lfeexpstr[blk] = br.read_bit
+          end
+        end
+      end
+
+      # Converter exponent strategy data
+      if info.strmtyp == 0
+        if num_blocks == 6 || br.read_bool # convexpstre
+          nfchans.times { br.skip_bits(5) }
+        end
+      end
+
+      # AHT (Adaptive Hybrid Transform) flags
+      if @eac3_ahte
+        # Coupling AHT eligibility: cplinu in all 6 blocks and exponents only in blk 0
+        cpl_elig = @eac3_cplinu[0] && @eac3_cplexpstr[0] != EXP_REUSE
+        if cpl_elig
+          (1...6).each do |blk|
+            if !@eac3_cplinu[blk] || @eac3_cplexpstr[blk] != EXP_REUSE
+              cpl_elig = false
+              break
+            end
+          end
+        end
+        @eac3_cplahtinu = cpl_elig ? br.read_bool : false
+
+        nfchans.times do |ch|
+          ch_elig = @eac3_chexpstr[0][ch] != EXP_REUSE
+          if ch_elig
+            (1...6).each do |blk|
+              if @eac3_chexpstr[blk][ch] != EXP_REUSE
+                ch_elig = false
+                break
+              end
+            end
+          end
+          @eac3_chahtinu[ch] = ch_elig ? br.read_bool : false
+        end
+
+        if lfeon
+          lfe_elig = @eac3_lfeexpstr[0] != EXP_REUSE
+          if lfe_elig
+            (1...6).each do |blk|
+              if @eac3_lfeexpstr[blk] != EXP_REUSE
+                lfe_elig = false
+                break
+              end
+            end
+          end
+          @eac3_lfeahtinu = lfe_elig ? br.read_bool : false
+        end
+      end
+
+      # Frame-level SNR offset
+      if @eac3_snroffststr == 0
+        @eac3_frmcsnroffst = br.read_bits(6)
+        @eac3_frmfsnroffst = br.read_bits(4)
+      end
+
+      # Transient pre-noise processing
+      if @eac3_transproce
+        nfchans.times do
+          if br.read_bool    # chintransproc
+            br.skip_bits(18) # transprocloc (10) + transproclen (8)
+          end
+        end
+      end
+
+      # Spectral extension attenuation
+      if @eac3_spxattene
+        nfchans.times do
+          if br.read_bool   # chinspxatten
+            br.skip_bits(5) # spxattencod
+          end
+        end
+      end
+
+      # Block start information
+      if info.numblkscod != 0
+        if br.read_bool # blkstrtinfoe
+          n = info.frame_bytes - 2
+          log2_n = 0
+          tmp = n
+          while tmp > 1
+            tmp >>= 1
+            log2_n += 1
+          end
+          nblkstrtbits = (num_blocks - 1) * (4 + log2_n)
+          br.skip_bits(nblkstrtbits)
+        end
+      end
+    end
+
+    private def decode_eac3_audio_block(br : BitReader, info : FrameInfo, blk : Int32) : Nil
+      nfchans = info.nfchans
+      acmod = info.acmod
+      lfeon = info.lfeon
+      fscod = info.fscod
+
+      # 1. Block switch & dither flags
+      if @eac3_blkswe
+        nfchans.times { |ch| @blksw[ch] = br.read_bool }
+      end
+      if @eac3_dithflage
+        nfchans.times { |ch| @dithflag[ch] = br.read_bool }
+      end
+
+      # 2. Dynamic range control
+      if br.read_bool # dynrnge
+        br.skip_bits(8)
+      end
+      if acmod == 0 && br.read_bool # dynrng2e
+        br.skip_bits(8)
+      end
+
+      # 3. Spectral Extension (SPX) strategy & coordinates (A/52E §E.1.2.4)
+      spxstre = (blk == 0) ? true : br.read_bool
+      if spxstre
+        @spxinu = br.read_bool
+        if @spxinu
+          if acmod == 1
+            @chinspx[0] = true
+          else
+            nfchans.times { |ch| @chinspx[ch] = br.read_bool }
+          end
+          spxstrtf = br.read_bits(2)
+          spxbegf = br.read_bits(3)
+          spxendf = br.read_bits(3)
+
+          spx_beg_sub = spxbegf < 6 ? spxbegf + 2 : (spxbegf * 2) - 3
+          spx_end_sub = spxendf < 3 ? spxendf + 5 : (spxendf * 2) + 3
+          @spx_copy_start_bin = spxstrtf * 12 + 25
+          @spx_begin_bin = spx_beg_sub * 12 + 25
+          @spx_end_bin = spx_end_sub * 12 + 25
+          @nspxsubnd = spx_end_sub - spx_beg_sub
+
+          if br.read_bool # spxbndstrce
+            @spxbndstrc[0] = false
+            i = 1
+            while i < @nspxsubnd && i < 17
+              @spxbndstrc[i] = br.read_bool
+              i += 1
+            end
+          else
+            i = 0
+            while i < @nspxsubnd && i < 17
+              idx = spx_beg_sub + i
+              @spxbndstrc[i] = idx < 17 ? Tables::EAC3_DEF_SPX_BND_STRC[idx] : true
+              i += 1
+            end
+            @spxbndstrc[0] = false
+          end
+
+          # Compute SPX band sizes
+          @nspxbnds = 1
+          @spxbndsz[0] = 12
+          i = 1
+          while i < @nspxsubnd && i < 17
+            if !@spxbndstrc[i]
+              @spxbndsz[@nspxbnds] = 12
+              @nspxbnds += 1
+            else
+              @spxbndsz[@nspxbnds - 1] += 12
+            end
+            i += 1
+          end
+        else
+          @chinspx.fill(false)
+          @eac3_firstspxcos.fill(true)
+        end
+      end
+
+      if @spxinu
+        nfchans.times do |ch|
+          next unless @chinspx[ch]
+          spxcoe = @eac3_firstspxcos[ch] ? true : br.read_bool
+          @eac3_firstspxcos[ch] = false
+          if spxcoe
+            blnd = br.read_bits(5).to_f64 / 32.0
+            @spxblnd[ch] = blnd
+            @spx_noise_blend[ch] = Math.sqrt(3.0 * blnd)
+            @spx_signal_blend[ch] = Math.sqrt(1.0 - blnd)
+            mstrspxco = br.read_bits(2) * 3
+            @nspxbnds.times do |bnd|
+              spxcoexp = br.read_bits(4)
+              spxcomant = br.read_bits(2)
+              if spxcoexp == 15
+                mant = spxcomant.to_f64
+                exp = 14 + mstrspxco
+              else
+                mant = (spxcomant + 4).to_f64
+                exp = spxcoexp + mstrspxco
+              end
+              @spxco[ch][bnd] = Math.ldexp(mant, -(exp + 2))
+            end
+          end
+        end
+      end
+
+      # 4. Coupling strategy & coordinates
+      @cplinu = @eac3_cplinu[blk]
+      if @eac3_cplstre[blk]
+        if @cplinu
+          ecplinu = br.read_bool
+          if ecplinu
+            raise Error.new("E-AC-3 enhanced coupling (ecplinu) is not supported")
+          end
+          if acmod == 2
+            @chincpl[0] = true
+            @chincpl[1] = true
+          else
+            nfchans.times { |ch| @chincpl[ch] = br.read_bool }
+          end
+          @phsflginu = (acmod == 2) ? br.read_bool : false
+          @cplbegf = br.read_bits(4)
+          if !@spxinu
+            @cplendf = br.read_bits(4)
+            @cplendmant = (@cplendf + 3) * 12 + 37
+          else
+            @cplendmant = @spx_begin_bin
+            @cplendf = (@cplendmant - 37) // 12 - 3
+          end
+          @cplstrtmant = @cplbegf * 12 + 37
+          @ncplsubnd = (@cplendmant - @cplstrtmant) // 12
+          if @ncplsubnd < 1 || @ncplsubnd > 18
+            raise Error.new("Invalid E-AC-3 coupling subband count: #{@ncplsubnd}")
+          end
+
+          if br.read_bool # cplbndstrce
+            @cplbndstrc[0] = false
+            @ncplbnd = 1
+            i = 1
+            while i < @ncplsubnd
+              flag = br.read_bool
+              @cplbndstrc[i] = flag
+              @ncplbnd += 1 unless flag
+              i += 1
+            end
+          else
+            @cplbndstrc[0] = false
+            @ncplbnd = 1
+            i = 1
+            while i < @ncplsubnd
+              idx = @cplbegf + i
+              flag = idx < 18 ? Tables::EAC3_DEF_CPL_BND_STRC[idx] : true
+              @cplbndstrc[i] = flag
+              @ncplbnd += 1 unless flag
+              i += 1
+            end
+          end
+        else
+          @chincpl.fill(false)
+          @eac3_firstcplcos.fill(true)
+          @eac3_firstcplleak = true
+          @phsflginu = false
+        end
+      end
+
+      if @cplinu
+        cplcoe_any = false
+        nfchans.times do |ch|
+          next unless @chincpl[ch]
+          cplcoe = @eac3_firstcplcos[ch] ? true : br.read_bool
+          @eac3_firstcplcos[ch] = false
+          if cplcoe
+            cplcoe_any = true
+            mstrcplco = br.read_bits(2) * 3
+            @ncplbnd.times do |bnd|
+              cplcoexp = br.read_bits(4)
+              cplcomant = br.read_bits(4)
+              if cplcoexp == 15
+                mant = cplcomant
+                exp = 14 + mstrcplco
+              else
+                mant = cplcomant + 16
+                exp = cplcoexp + mstrcplco
+              end
+              @cplco[ch][bnd] = Math.ldexp(mant.to_f64, -(exp + 2))
+            end
+          end
+        end
+
+        if acmod == 2 && @phsflginu && cplcoe_any
+          @ncplbnd.times { |bnd| @phsflg[bnd] = br.read_bool }
+        end
+      end
+
+      # 5. Rematrixing (stereo only)
+      if acmod == 2
+        rematstr = (blk == 0) ? true : br.read_bool
+        if rematstr
+          end_bin = if @cplinu
+                      @cplstrtmant
+                    elsif @spxinu
+                      @spx_begin_bin
+                    else
+                      253
+                    end
+          @nrematbnds = 4
+          4.times do |b|
+            if Tables::REMAT_BANDS[b][0] >= end_bin
+              @nrematbnds = b
+              break
+            end
+          end
+          @nrematbnds.times { |bnd| @rematflg[bnd] = br.read_bool }
+        end
+      end
+
+      # 6. Exponent strategies (always decoded in audfrm for E-AC-3)
+      cplexpstr = @eac3_cplexpstr[blk]
+      chexpstr = StaticArray(Int32, 5).new(EXP_REUSE)
+      nfchans.times { |ch| chexpstr[ch] = @eac3_chexpstr[blk][ch] }
+      lfeexpstr = lfeon ? @eac3_lfeexpstr[blk] : EXP_REUSE
+
+      nfchans.times do |ch|
+        if chexpstr[ch] != EXP_REUSE
+          if @chincpl[ch]
+            @endmant[ch] = @cplstrtmant
+          elsif @chinspx[ch]
+            @endmant[ch] = @spx_begin_bin
+          else
+            chbwcod = br.read_bits(6)
+            if chbwcod > 60
+              raise Error.new("Invalid E-AC-3 chbwcod=#{chbwcod}")
+            end
+            @endmant[ch] = ((chbwcod + 12) * 3) + 37
+          end
+        elsif @chincpl[ch]
+          @endmant[ch] = @cplstrtmant
+        elsif @chinspx[ch]
+          @endmant[ch] = @spx_begin_bin
+        end
+      end
+
+      # 7. Exponents
+      if @cplinu && cplexpstr != EXP_REUSE
+        grpsize = 1 << (cplexpstr - 1)
+        ncplgrps = (@cplendmant - @cplstrtmant) // (3 * grpsize)
+        absexp = br.read_bits(4) << 1
+        decode_exponents(br, cplexpstr, ncplgrps, absexp, @cplexps, @cplstrtmant, store_first: false)
+      end
+
+      nfchans.times do |ch|
+        if chexpstr[ch] != EXP_REUSE
+          grpsize = 1 << (chexpstr[ch] - 1)
+          nchgrps = (@endmant[ch] + (3 * grpsize) - 4) // (3 * grpsize)
+          absexp = br.read_bits(4)
+          decode_exponents(br, chexpstr[ch], nchgrps, absexp, @exps[ch], 0, store_first: true)
+          br.skip_bits(2) # gainrng
+        end
+      end
+
+      if lfeon && lfeexpstr != EXP_REUSE
+        absexp = br.read_bits(4)
+        decode_exponents(br, EXP_D15, 2, absexp, @exps[nfchans], 0, store_first: true)
+      end
+
+      # 8. Bit allocation parametric info
+      if @eac3_bamode
+        if br.read_bool # baie
+          @sdecay = Tables::SLOW_DECAY[br.read_bits(2)]
+          @fdecay = Tables::FAST_DECAY[br.read_bits(2)]
+          @sgain = Tables::SLOW_GAIN[br.read_bits(2)]
+          @dbknee = Tables::DB_PER_BIT[br.read_bits(2)]
+          @floor = Tables::FLOOR_TAB[br.read_bits(3)]
+        end
+      end
+
+      case @eac3_snroffststr
+      when 0
+        @csnroffst = @eac3_frmcsnroffst
+        @cplfsnroffst = @eac3_frmfsnroffst
+        @fsnroffst.fill(@eac3_frmfsnroffst)
+        @lfefsnroffst = @eac3_frmfsnroffst
+      when 1
+        if blk == 0
+          @csnroffst = br.read_bits(6)
+          @cplfsnroffst = br.read_bits(4) if @cplinu
+          nfchans.times { |ch| @fsnroffst[ch] = br.read_bits(4) }
+          @lfefsnroffst = br.read_bits(4) if lfeon
+        end
+      when 2
+        if blk == 0 || br.read_bool # snroffste
+          @csnroffst = br.read_bits(6)
+          @cplfsnroffst = br.read_bits(4) if @cplinu
+          nfchans.times { |ch| @fsnroffst[ch] = br.read_bits(4) }
+          @lfefsnroffst = br.read_bits(4) if lfeon
+        end
+      end
+
+      if @eac3_frmfgaincode
+        fgaincode = (blk == 0) ? true : br.read_bool
+        if fgaincode
+          @cplfgain = Tables::FAST_GAIN[br.read_bits(3)] if @cplinu
+          nfchans.times { |ch| @fgain[ch] = Tables::FAST_GAIN[br.read_bits(3)] }
+          @lfefgain = Tables::FAST_GAIN[br.read_bits(3)] if lfeon
+        end
+      end
+
+      if info.strmtyp == 0
+        if br.read_bool # convsnroffste
+          br.skip_bits(10)
+        end
+      end
+
+      if @cplinu
+        cplleake = @eac3_firstcplleak ? true : br.read_bool
+        @eac3_firstcplleak = false
+        if cplleake
+          @cplfleak = br.read_bits(3)
+          @cplsleak = br.read_bits(3)
+        end
+      end
+
+      if @eac3_dbaflde
+        if br.read_bool # deltbaie
+          @cpldeltbae = br.read_bits(2) if @cplinu
+          nfchans.times { |ch| @deltbae[ch] = br.read_bits(2) }
+
+          if @cplinu && @cpldeltbae == 1
+            @cpldeltnseg = br.read_bits(3) + 1
+            @cpldeltnseg.times do |seg|
+              @cpldeltoffst[seg] = br.read_bits(5)
+              @cpldeltlen[seg] = br.read_bits(4)
+              @cpldeltba[seg] = br.read_bits(3)
+            end
+          end
+
+          nfchans.times do |ch|
+            if @deltbae[ch] == 1
+              @deltnseg[ch] = br.read_bits(3) + 1
+              @deltnseg[ch].times do |seg|
+                @deltoffst[ch][seg] = br.read_bits(5)
+                @deltlen[ch][seg] = br.read_bits(4)
+                @deltba[ch][seg] = br.read_bits(3)
+              end
+            end
+          end
+        end
+      end
+
+      # 9. Skip dummy data
+      if @eac3_skipflde
+        if br.read_bool # skiple
+          skipl = br.read_bits(9)
+          br.skip_bits(skipl * 8)
+        end
+      end
+
+      # 10. Parametric bit allocation
+      if @cplinu
+        run_bit_allocation(
+          start: @cplstrtmant,
+          stop: @cplendmant,
+          exps: @cplexps,
+          bap: @cplbap,
+          fscod: fscod,
+          fgain: @cplfgain,
+          fsnroffst: @cplfsnroffst,
+          is_cpl: true,
+          deltbae: @cpldeltbae,
+          deltnseg: @cpldeltnseg,
+          deltoffst: @cpldeltoffst.to_slice,
+          deltlen: @cpldeltlen.to_slice,
+          deltba: @cpldeltba.to_slice,
+        )
+      end
+
+      nfchans.times do |ch|
+        run_bit_allocation(
+          start: 0,
+          stop: @endmant[ch],
+          exps: @exps[ch],
+          bap: @bap[ch],
+          fscod: fscod,
+          fgain: @fgain[ch],
+          fsnroffst: @fsnroffst[ch],
+          is_cpl: false,
+          deltbae: @deltbae[ch],
+          deltnseg: @deltnseg[ch],
+          deltoffst: @deltoffst[ch],
+          deltlen: @deltlen[ch],
+          deltba: @deltba[ch],
+        )
+      end
+
+      if lfeon
+        run_bit_allocation(
+          start: 0,
+          stop: 7,
+          exps: @exps[nfchans],
+          bap: @bap[nfchans],
+          fscod: fscod,
+          fgain: @lfefgain,
+          fsnroffst: @lfefsnroffst,
+          is_cpl: false,
+          deltbae: 2,
+          deltnseg: 0,
+          deltoffst: @cpldeltoffst.to_slice,
+          deltlen: @cpldeltlen.to_slice,
+          deltba: @cpldeltba.to_slice,
+        )
+      end
+
+      # 11. Decode quantized mantissas (standard or AHT)
+      @q3_cnt = 0
+      @q5_cnt = 0
+      @q11_cnt = 0
+      got_cplchan = false
+
+      nfchans.times do |ch|
+        c = @coeffs[ch]
+        c.fill(0.0)
+        if @eac3_chahtinu[ch]
+          if blk == 0
+            decode_aht_mantissas(br, 0, @endmant[ch], @exps[ch], @bap[ch], @eac3_aht_ch[ch])
+          end
+          @endmant[ch].times { |b| c[b] = @eac3_aht_ch[ch][blk][b] }
+        else
+          decode_mantissas(br, 0, @endmant[ch], @exps[ch], @bap[ch], c, @dithflag[ch])
+        end
+
+        if @cplinu && @chincpl[ch] && !got_cplchan
+          @cpl_coeffs.fill(0.0)
+          if @eac3_cplahtinu
+            if blk == 0
+              decode_aht_mantissas(br, @cplstrtmant, @cplendmant, @cplexps, @cplbap, @eac3_aht_cpl)
+            end
+            (@cplstrtmant...@cplendmant).each { |b| @cpl_coeffs[b] = @eac3_aht_cpl[blk][b] }
+          else
+            decode_mantissas(br, @cplstrtmant, @cplendmant, @cplexps, @cplbap, @cpl_coeffs, false)
+          end
+          got_cplchan = true
+        end
+      end
+
+      if lfeon
+        lfe_c = @coeffs[nfchans]
+        lfe_c.fill(0.0)
+        if @eac3_lfeahtinu
+          if blk == 0
+            decode_aht_mantissas(br, 0, 7, @exps[nfchans], @bap[nfchans], @eac3_aht_ch[nfchans])
+          end
+          7.times { |b| lfe_c[b] = @eac3_aht_ch[nfchans][blk][b] }
+        else
+          decode_mantissas(br, 0, 7, @exps[nfchans], @bap[nfchans], lfe_c, false)
+        end
+      end
+
+      # 12. Uncouple coupling channel into coupled channels
+      if @cplinu
+        nfchans.times do |ch|
+          next unless @chincpl[ch]
+          c = @coeffs[ch]
+          dith = @dithflag[ch]
+          bin = @cplstrtmant
+          bnd = -1
+          @ncplsubnd.times do |subnd|
+            bnd += 1 if subnd == 0 || !@cplbndstrc[subnd]
+            coord = @cplco[ch][bnd]
+            if acmod == 2 && ch == 1 && @phsflginu && @phsflg[bnd]
+              coord = -coord
+            end
+            12.times do |k|
+              b = bin + k
+              if @cplbap[b] == 0 && dith
+                c[b] = next_dither * Tables::EXP_SCALE[@cplexps[b]] * coord
+              else
+                c[b] = @cpl_coeffs[b] * coord
+              end
+            end
+            bin += 12
+          end
+        end
+      end
+
+      # 13. Spectral Extension (SPX) synthesis (A/52E §E.3.2)
+      if @spxinu
+        apply_spx(nfchans)
+      end
+
+      # 14. Stereo rematrixing
+      if acmod == 2
+        c0 = @coeffs[0]
+        c1 = @coeffs[1]
+        limit = Math.min(@endmant[0], @endmant[1])
+        @nrematbnds.times do |bnd|
+          next unless @rematflg[bnd]
+          s, e = Tables::REMAT_BANDS[bnd]
+          e = limit if e > limit
+          b = s
+          while b < e
+            l = c0[b]
+            r = c1[b]
+            c0[b] = l + r
+            c1[b] = l - r
+            b += 1
+          end
+        end
+      end
+
+      # 15. IMDCT + KBD window + overlap-add
+      nfchans.times do |ch|
+        if @blksw[ch]
+          @imdct.imdct_256(@coeffs[ch].to_unsafe, @delay[ch].to_unsafe, @block_pcm[ch].to_unsafe)
+        else
+          @imdct.imdct_512(@coeffs[ch].to_unsafe, @delay[ch].to_unsafe, @block_pcm[ch].to_unsafe)
+        end
+      end
+
+      if lfeon
+        @imdct.imdct_512(@coeffs[nfchans].to_unsafe, @delay[nfchans].to_unsafe, @block_pcm[nfchans].to_unsafe)
+      end
+    end
+
+    # E-AC-3 Spectral Extension (SPX) synthesis: replicates lower-band spectral
+    # coefficients into the SPX range, blends with LFSR noise, normalizes per-band
+    # RMS energy, and scales by the decoded SPX coordinates.
+    private def apply_spx(nfchans : Int32) : Nil
+      nfchans.times do |ch|
+        next unless @chinspx[ch]
+        c = @coeffs[ch]
+        copy_len = @spx_begin_bin - @spx_copy_start_bin
+        next if copy_len <= 0
+
+        # Copy lower-band bins into SPX range
+        dst_bin = @spx_begin_bin
+        src_off = 0
+        while dst_bin < @spx_end_bin && dst_bin < 256
+          c[dst_bin] = c[@spx_copy_start_bin + src_off]
+          src_off += 1
+          src_off = 0 if src_off >= copy_len
+          dst_bin += 1
+        end
+
+        # Normalize each SPX band and blend with noise
+        sig_blend = @spx_signal_blend[ch]
+        noi_blend = @spx_noise_blend[ch]
+        bin = @spx_begin_bin
+        @nspxbnds.times do |bnd|
+          sz = @spxbndsz[bnd]
+          stop = bin + sz
+          stop = 256 if stop > 256
+          count = stop - bin
+          break if count <= 0
+
+          rms_sum = 0.0
+          i = bin
+          while i < stop
+            rms_sum += c[i] * c[i]
+            i += 1
+          end
+          rms = Math.sqrt(rms_sum / count)
+          inv_rms = rms > 1e-12 ? (1.0 / rms) : 0.0
+          coord = @spxco[ch][bnd]
+
+          i = bin
+          while i < stop
+            sig = c[i] * inv_rms * sig_blend
+            noi = next_dither * noi_blend
+            c[i] = (sig + noi) * coord
+            i += 1
+          end
+          bin = stop
+        end
+      end
+    end
+
+    # E-AC-3 Adaptive Hybrid Transform (AHT) 6-block GAQ/IDCT-II mantissa decoder.
+    private def decode_aht_mantissas(
+      br : BitReader,
+      start : Int32,
+      stop : Int32,
+      exps : Array(Int32),
+      bap : Array(Int32),
+      dst_blocks : Array(Array(Float64)),
+    ) : Nil
+      gaq_mode = br.read_bits(2)
+      gaq_gains = Array(Int32).new(256, 0)
+      gaq_count = 0
+
+      if gaq_mode == 1 || gaq_mode == 2
+        # Pre-mantissa GAQ gain codes
+        bin = start
+        while bin < stop
+          if bap[bin] > 7 && bap[bin] < 18
+            gaq_gains[gaq_count] = br.read_bits(gaq_mode == 1 ? 1 : 2)
+            gaq_count += 1
+          end
+          bin += 1
+        end
+      end
+
+      # 6-point IDCT-II cosine basis for AHT (A/52E §E.3.3)
+      bin = start
+      while bin < stop
+        b = bap[bin]
+        scale = Tables::EXP_SCALE[exps[bin]]
+        mants = StaticArray(Float64, 6).new(0.0)
+
+        if b == 0
+          6.times { |k| mants[k] = 0.0 }
+        elsif b <= 5
+          bits = b + 1
+          6.times do |k|
+            v = br.read_signed_bits(bits)
+            mants[k] = Math.ldexp(v.to_f64, -(bits - 1))
+          end
+        else
+          bits = Tables::ASYM_BITS[b < 16 ? b : 15]
+          6.times do |k|
+            v = br.read_signed_bits(bits)
+            mants[k] = Math.ldexp(v.to_f64, -(bits - 1))
+          end
+        end
+
+        # Inverse 6-point DCT-II across the 6 audio blocks
+        6.times do |blk|
+          sum = 0.0
+          6.times do |k|
+            c_val = Math.cos(Math::PI * k * (2 * blk + 1) / 12.0)
+            w = k == 0 ? 1.0 : Math.sqrt(2.0)
+            sum += w * mants[k] * c_val
+          end
+          dst_blocks[blk][bin] = (sum / 6.0) * scale
+        end
+
+        bin += 1
+      end
     end
 
     private def decode_audio_block(br : BitReader, info : FrameInfo, blk : Int32) : Nil
@@ -944,8 +2055,8 @@ module Kino::AC3
       base_sample = blk * SAMPLES_PER_BLOCK
 
       if downmix_stereo
-        clev = Tables::CMIXLEV[info.cmixlev]
-        slev = Tables::SURMIXLEV[info.surmixlev]
+        clev = info.lorocmixlev
+        slev = info.lorosurmixlev
         out_idx = base_sample * 2
 
         case acmod

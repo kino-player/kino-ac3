@@ -164,7 +164,7 @@ module Kino::AC3
     @eac3_cplinu = StaticArray(Bool, 6).new(false)
     @eac3_cplstre = StaticArray(Bool, 6).new(false)
     @eac3_cplexpstr = StaticArray(Int32, 6).new(EXP_REUSE)
-    @eac3_chexpstr = Array(Array(Int32)).new(6) { Array(Int32).new(5, EXP_REUSE) }
+    @eac3_chexpstr = Array(Array(Int32)).new(6) { Array(Int32).new(5, ::Kino::AC3::FrameDecoder::EXP_REUSE) }
     @eac3_lfeexpstr = StaticArray(Int32, 6).new(EXP_REUSE)
     @eac3_frmcsnroffst : Int32 = 0
     @eac3_frmfsnroffst : Int32 = 0
